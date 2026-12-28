@@ -1,0 +1,125 @@
+name: Release
+
+# Tag pushes build Linux here. Windows and macOS are built locally with
+# packaging/release.ps1. Run this workflow manually to build any platform on GitHub.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build
+        required: true
+      platforms:
+        description: Comma-separated runners to build on
+        default: windows-latest,ubuntu-latest,macos-latest
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    outputs:
+      platforms: ${{ steps.platforms.outputs.list }}
+    steps:
+      - id: platforms
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'ubuntu-latest' }}
+        run: echo "list=$(jq -cn --arg p "$PLATFORMS" '$p | split(",")')" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Create release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then exit 0; fi
+          version=${TAG#v}
+          : > notes.md
+          for section in Fixed Added Changed; do
+            entries=$(awk -v v="## $version" -v s="### $section" '
+              { sub(/\r$/, "") }
+              /^## / { inver = ($0 == v); insec = 0; next }
+              /^### / { insec = inver && ($0 == s); next }
+              insec && NF { print }
+            ' CHANGELOG.md)
+            if [ -z "$entries" ]; then
+              entries="Nothing was $(echo "$section" | tr 'A-Z' 'a-z')."
+            fi
+            printf '## %s\n\n%s\n\n' "$section" "$entries" >> notes.md
+          done
+          cat >> notes.md <<'EOF'
+          ## Download
+
+          | Platform | File |
+          | --- | --- |
+          | Windows 10/11 (64-bit) | `rustyboot-windows-x64-setup.exe` |
+          | macOS (Apple Silicon) | `rustyboot-macos-arm64.dmg` |
+          | macOS (Intel) | `rustyboot-macos-x64.dmg` |
+          | Linux (Debian, Ubuntu) | `rustyboot-linux-x64.deb` |
+
+          On Windows, run the setup file. On macOS, open the `.dmg` and drag rustyboot into Applications. On Linux, open the `.deb` or run `sudo apt install ./rustyboot-linux-x64.deb`. Each platform appears below as soon as its build finishes. The builds are unsigned, so Windows SmartScreen or macOS Gatekeeper may ask you to confirm the first launch.
+          EOF
+          gh release create "$TAG" --title "rustyboot $TAG" --notes-file notes.md --latest
+
+  build:
+    needs: create
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.create.outputs.platforms) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Pick targets
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows) echo "TARGETS=x86_64-pc-windows-msvc" >> "$GITHUB_ENV" ;;
+            Linux) echo "TARGETS=x86_64-unknown-linux-gnu" >> "$GITHUB_ENV" ;;
+            macOS) echo "TARGETS=aarch64-apple-darwin,x86_64-apple-darwin" >> "$GITHUB_ENV" ;;
+          esac
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGETS }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libgl1-mesa-dev libssl-dev pkg-config
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        shell: bash
+        run: test -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" || choco install innosetup -y --no-progress
+      - name: Build and publish
+        shell: bash
+        run: |
+          mkdir -p dist
+          version=${TAG#v}
+          for target in ${TARGETS//,/ }; do
+            cargo build --release --locked -p rb-app --target "$target"
+            bin=target/$target/release
+            case "$target" in
+              *windows*)
+                asset=dist/rustyboot-windows-x64-setup.exe
+                MSYS2_ARG_CONV_EXCL='*' "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DVersion=$version" "/DSource=..\\target\\$target\\release\\rustyboot.exe" packaging/windows.iss
+                ;;
+              *linux*)
+                asset=dist/rustyboot-linux-x64.deb
+                bash packaging/linux.sh "$bin/rustyboot" "$version" "$asset"
+                ;;
+              *darwin*)
+                arch=x64
+                if [[ $target == aarch64* ]]; then arch=arm64; fi
+                asset=dist/rustyboot-macos-$arch.dmg
+                bash packaging/macos.sh "$bin/rustyboot" "$version" "$asset"
+                ;;
+            esac
+            gh release upload "$TAG" "$asset" --clobber
+          done

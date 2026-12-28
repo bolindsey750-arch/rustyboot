@@ -1,0 +1,42 @@
+[package]
+name = "rb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "cookies", "charset", "http2", "gzip"] }
+dirs = "6"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+crc32fast = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+flate2 = "1"
+bzip2 = "0.6"
+lzma-rust2 = "0.27"
+ruzstd = "0.9"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+percent-encoding = "2"
+rand = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
