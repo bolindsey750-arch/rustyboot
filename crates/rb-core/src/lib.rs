@@ -10,6 +10,7 @@ pub mod iso;
 pub mod job;
 pub mod settings;
 pub mod unattend;
+pub mod usb;
 pub mod util;
 pub mod wim;
 pub mod write;

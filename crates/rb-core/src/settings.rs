@@ -15,6 +15,7 @@ pub struct Settings {
     pub accent: [u8; 3],
     pub glass: bool,
     pub ui_scale: f32,
+    #[serde(rename = "verify_writes")]
     pub verify: bool,
     pub show_external: bool,
     pub notifications: bool,
@@ -23,6 +24,8 @@ pub struct Settings {
     pub connections: usize,
     pub check_downloads: bool,
     pub windows: crate::unattend::Options,
+    /// Measured write speed in bytes per second, keyed by drive and USB link speed.
+    pub speeds: std::collections::BTreeMap<String, u64>,
 }
 
 impl Default for Settings {
@@ -32,7 +35,7 @@ impl Default for Settings {
             accent: [255, 106, 26],
             glass: true,
             ui_scale: 1.0,
-            verify: true,
+            verify: false,
             show_external: false,
             notifications: true,
             prevent_sleep: true,
@@ -40,6 +43,7 @@ impl Default for Settings {
             connections: 8,
             check_downloads: true,
             windows: Default::default(),
+            speeds: Default::default(),
         }
     }
 }

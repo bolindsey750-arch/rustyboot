@@ -32,7 +32,8 @@ On Windows, run the setup file. On macOS, open the `.dmg` and drag rustyboot int
 - Reads compressed images directly: `.gz`, `.xz`, `.zst`, `.bz2` and `.zip`
 - Pipelined writing that reads and decompresses while the drive is being written
 - Parallel XZ decompression
-- Optional verification of everything written to the drive
+- Shows each drive's USB connection speed and points out when a faster USB port on your computer would speed up writing
+- Optional verification of everything written to the drive, off by default
 - Live speed, time remaining and a speed graph
 
 ### Windows installation drives

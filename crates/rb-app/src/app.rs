@@ -8,6 +8,7 @@ use rb_core::fat32::Scheme;
 use rb_core::image::{self as disk_image, Image, Kind};
 use rb_core::job::{Job, Mode, Op, Progress};
 use rb_core::settings::{Settings, ThemeChoice};
+use rb_core::usb::{self, Advice};
 use rb_core::util::{fmt_duration, fmt_size, fmt_speed};
 use rb_core::write::uses_files;
 use std::path::PathBuf;
@@ -64,6 +65,8 @@ struct Toast {
 
 pub struct Running {
     pub p: Progress,
+    speed_key: Option<String>,
+    measured: f64,
     pub title: String,
     pub finished: bool,
 }
@@ -255,8 +258,9 @@ impl App {
 
     fn start(&mut self, job: Job, title: String) {
         let c = self.ctx.clone();
+        let speed_key = if matches!(job.op, Op::Write { .. }) { usb::speed_key(&job.drive) } else { None };
         let p = helper::start(job, move || c.request_repaint());
-        self.job = Some(Running { p, title, finished: false });
+        self.job = Some(Running { p, title, finished: false, speed_key, measured: 0.0 });
     }
 
     fn poll(&mut self) {
@@ -266,7 +270,7 @@ impl App {
         while let Ok(mut v) = self.drive_rx.try_recv() {
             if self.shot.is_some() && v.is_empty() {
                 // Screenshots for the README show a sample drive.
-                v.push(Drive { id: "demo".into(), name: "SanDisk Ultra".into(), serial: String::new(), size: 32_000_000_000, sector: 512, bus: "USB".into(), removable: true, volumes: vec!["USB E:".into()], file: false });
+                v.push(Drive { id: "demo".into(), name: "SanDisk Ultra".into(), serial: String::new(), size: 32_000_000_000, sector: 512, bus: "USB".into(), removable: true, volumes: vec!["USB E:".into()], file: false, usb: Some(usb::Link { current: 5000, device: 5000, port: 5000, best: 5000 }) });
             }
             self.drives = v;
             if self.selected().is_none() {
@@ -276,8 +280,16 @@ impl App {
         if let Some(j) = &mut self.job {
             if !j.finished {
                 let st = j.p.status();
+                if st.stage == "Writing" && st.speed > 0.0 && st.done > 64 << 20 {
+                    j.measured = st.speed;
+                }
                 if let Some(r) = st.result {
                     j.finished = true;
+                    if let (Some(k), Ok(_)) = (j.speed_key.take(), &r) {
+                        if j.measured > 0.0 {
+                            self.s.speeds.insert(k, j.measured as u64);
+                        }
+                    }
                     self.log.extend(st.log);
                     match r {
                         Ok(m) => {
@@ -458,13 +470,67 @@ impl App {
             ui.painter().rect(r, 8.0, if on { t.accent.gamma_multiply(0.12) } else if resp.hovered() { t.hover } else { t.card }, stroke, StrokeKind::Inside);
             paint_icon(ui, if d.removable { "usb" } else { "hard-drive" }, pos2(r.left() + 24.0, r.center().y), 20.0, if on { t.accent } else { t.muted });
             text_at(ui, pos2(r.left() + 46.0, r.top() + 17.0), Align2::LEFT_CENTER, &d.name, r.width() - 160.0, FontId::new(13.5, strong()), t.text);
-            let sub = if d.volumes.is_empty() { d.bus.clone() } else { format!("{}  ·  {}", d.bus, d.volumes.join(", ")) };
+            let bus = match d.usb {
+                Some(l) if l.device > l.current => format!("{}  ·  supports {}", usb::label(l.current), usb::name(l.device)),
+                Some(l) => usb::label(l.current),
+                None => d.bus.clone(),
+            };
+            let sub = if d.volumes.is_empty() { bus } else { format!("{bus}  ·  {}", d.volumes.join(", ")) };
             text_at(ui, pos2(r.left() + 46.0, r.top() + 35.0), Align2::LEFT_CENTER, &sub, r.width() - 160.0, FontId::proportional(12.0), t.muted);
             text_at(ui, pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, &fmt_size(d.size), 100.0, FontId::proportional(13.0), t.muted);
             if resp.clicked() && !busy {
                 self.drive = Some(d.id);
             }
         }
+        if self.page == Page::Create && !busy {
+            self.usb_advice(ui);
+        }
+    }
+
+    fn usb_advice(&self, ui: &mut Ui) {
+        let t = self.t;
+        let Some(d) = self.selected() else { return };
+        let Some(l) = d.usb else { return };
+        let Some(a) = l.advice() else { return };
+        let now = usb::throughput(l.current);
+        let then = usb::throughput(a.target());
+        let measured = usb::speed_key(d).and_then(|k| self.s.speeds.get(&k)).map(|s| *s as f32 / 1e6);
+        let gain = if a.gain() >= 10.0 { format!("{:.0}×", a.gain()) } else { format!("{:.1}×", a.gain()) };
+        let title = match a {
+            Advice::Port { .. } => format!("A faster USB port could speed this up by up to {gain}"),
+            Advice::Cable { .. } => format!("This drive is running slower than its port allows"),
+        };
+        let how = match a {
+            Advice::Port { speed, .. } => format!(
+                "This drive supports {} but is connected at {}. Plug it into a {} port on this computer to raise the limit from about {now:.0} MB/s to {then:.0} MB/s.",
+                usb::name(l.device),
+                usb::label(l.current),
+                usb::name(speed)
+            ),
+            Advice::Cable { speed, .. } => format!(
+                "The drive and this port both support {}, but they connected at {}. Try another cable or remove any adapter to reach up to {then:.0} MB/s.",
+                usb::name(speed),
+                usb::label(l.current)
+            ),
+        };
+        let note = match measured {
+            Some(m) if m < now * 0.6 => format!("Last time this drive wrote at {m:.0} MB/s, below this connection's limit, so a faster link may not help much."),
+            Some(m) => format!("Last time this drive wrote at {m:.0} MB/s on this connection."),
+            None => "The actual speed also depends on the drive's memory.".into(),
+        };
+        ui.add_space(6.0);
+        egui::Frame::new().fill(t.warn.gamma_multiply(0.1)).stroke(Stroke::new(1.0_f32, t.warn.gamma_multiply(0.5))).corner_radius(8).inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            icon_row(ui, "triangle-alert", 18.0, t.warn, |ui| {
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(title).family(strong()).color(t.text));
+                    muted(ui, &t, how);
+                    muted(ui, &t, note);
+                });
+            });
+        });
     }
 
     fn create_page(&mut self, ui: &mut Ui) {

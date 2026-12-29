@@ -234,6 +234,9 @@ pub fn execute(job: &Job, p: &Progress) -> Result<String> {
     let t0 = Instant::now();
     let d = &job.drive;
     p.log(format!("Drive: {} ({}, {})", d.title(), fmt_size(d.size), d.id));
+    if let Some(l) = d.usb {
+        p.log(format!("Connected at {}, drive supports {}", crate::usb::label(l.current), crate::usb::label(l.device)));
+    }
     let msg = match &job.op {
         Op::Write { image: path, mode, scheme, label, verify, windows } => {
             p.stage("Preparing");

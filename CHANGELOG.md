@@ -2,6 +2,19 @@
 
 Each release lists what was fixed, added and changed. Leave a section empty when there is nothing to report, and the release notes will say so.
 
+## 0.1.1
+
+### Fixed
+
+### Added
+
+- Each drive shows its USB connection speed.
+- A notice when a faster USB port on the computer could speed up writing, with an estimate of how much faster it could be.
+
+### Changed
+
+- Verifying the drive after writing is off by default.
+
 ## 0.1.0
 
 ### Fixed

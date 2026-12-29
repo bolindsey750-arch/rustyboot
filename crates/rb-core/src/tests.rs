@@ -272,3 +272,15 @@ fn live_windows() {
         println!("{} {}", r.file, r.arch);
     }
 }
+
+#[test]
+fn usb_advice() {
+    use crate::usb::{Advice, Link, bos_speed};
+    let slow = Link { current: 480, device: 5000, port: 480, best: 5000 };
+    assert_eq!(slow.advice(), Some(Advice::Port { speed: 5000, gain: 10.0 }));
+    assert_eq!(Link { best: 480, ..slow }.advice(), None);
+    assert_eq!(Link { device: 480, ..slow }.advice(), None);
+    assert!(matches!(Link { port: 5000, ..slow }.advice(), Some(Advice::Cable { .. })));
+    let bos = [5, 0x0f, 15, 0, 1, 10, 0x10, 3, 0, 0x0e, 0, 1, 0, 0, 0];
+    assert_eq!(bos_speed(&bos), 5000);
+}

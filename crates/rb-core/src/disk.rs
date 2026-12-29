@@ -20,6 +20,8 @@ pub struct Drive {
     /// A plain file standing in for a drive. Used for tests and for writing to an image file.
     #[serde(default)]
     pub file: bool,
+    #[serde(default)]
+    pub usb: Option<crate::usb::Link>,
 }
 
 impl Drive {
@@ -41,6 +43,7 @@ impl Drive {
             removable: true,
             volumes: vec![],
             file: true,
+            usb: None,
         }
     }
 
@@ -262,6 +265,31 @@ mod imp {
     }
 
     pub fn list() -> Vec<Drive> {
+        let mut out = disks();
+        // USB link details rarely change while a drive stays connected, so they are cached.
+        static CACHE: std::sync::Mutex<Vec<(String, String, Option<crate::usb::Link>, std::time::Instant)>> = std::sync::Mutex::new(vec![]);
+        let mut cache = CACHE.lock().unwrap();
+        cache.retain(|c| out.iter().any(|d| c.0 == d.id));
+        if !out.is_empty() {
+            let fresh = out.iter().all(|d| cache.iter().any(|c| c.0 == d.id && c.1 == d.serial && c.3.elapsed().as_secs() < 30));
+            if !fresh {
+                let links = crate::usb::win::links();
+                *cache = out
+                    .iter()
+                    .map(|d| {
+                        let n = d.id.trim_start_matches(r"\\.\PhysicalDrive").parse::<u32>().unwrap_or(u32::MAX);
+                        (d.id.clone(), d.serial.clone(), links.get(&n).copied(), std::time::Instant::now())
+                    })
+                    .collect();
+            }
+            for d in &mut out {
+                d.usb = cache.iter().find(|c| c.0 == d.id).and_then(|c| c.2);
+            }
+        }
+        out
+    }
+
+    fn disks() -> Vec<Drive> {
         let vols = volumes();
         let sys = system_disks(&vols);
         let mut out = vec![];
@@ -316,6 +344,7 @@ mod imp {
                 removable: removable || bus != BusTypeUsb,
                 volumes,
                 file: false,
+                usb: None,
             });
         }
         out
@@ -453,6 +482,7 @@ mod imp {
             if name.is_empty() {
                 name = id.clone();
             }
+            let usb = crate::usb::linux::link_of(&id);
             out.push(Drive {
                 id,
                 name,
@@ -463,6 +493,7 @@ mod imp {
                 removable: rm || tran == "mmc",
                 volumes: ms.into_iter().map(|(_, m, l)| if l.is_empty() { m } else { l }).collect(),
                 file: false,
+                usb,
             });
         }
         out
@@ -588,7 +619,14 @@ mod imp {
                 removable: removable || b(&i, "RemovableMediaOrExternalDevice") && n(&i, "TotalSize") < 300_000_000_000,
                 volumes,
                 file: false,
+                usb: None,
             });
+        }
+        if !out.is_empty() {
+            let links = crate::usb::mac::links();
+            for d in &mut out {
+                d.usb = links.get(d.id.trim_start_matches("/dev/")).copied();
+            }
         }
         out
     }
