@@ -2,6 +2,20 @@
 
 Each release lists what was fixed, added and changed. Leave a section empty when there is nothing to report, and the release notes will say so.
 
+## 0.1.2
+
+### Fixed
+
+- Writing to a drive on Windows no longer fails with "The device is not ready" after the old partition table is removed.
+- Windows no longer tries to open new partitions while an image is still being written.
+- A write that fails briefly is retried before the error is shown.
+
+### Added
+
+### Changed
+
+- Drive names are checked less often, which cuts down on repeated requests to USB drives.
+
 ## 0.1.1
 
 ### Fixed

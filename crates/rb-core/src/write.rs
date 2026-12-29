@@ -121,6 +121,9 @@ fn pipeline(disk: &Disk, src: &mut dyn Source, total: u64, verify: bool, p: &Pro
     let sector = disk.sector as usize;
     let mut hashes = vec![];
     let mut written = 0u64;
+    // The start of the drive holds the partition table. Writing it last keeps the system
+    // from mounting the new partitions while they are still being written.
+    let mut head: Option<Chunk> = None;
     std::thread::scope(|scope| -> Result<()> {
         let (free_tx, free_rx) = sync_channel::<Aligned>(DEPTH);
         for _ in 0..DEPTH {
@@ -152,6 +155,15 @@ fn pipeline(disk: &Disk, src: &mut dyn Source, total: u64, verify: bool, p: &Pro
         for c in rx.iter() {
             p.check()?;
             let c = c?;
+            if c.off == 0 && head.is_none() {
+                let mut copy = Aligned::new(c.len);
+                copy.as_mut().copy_from_slice(&c.buf.as_slice()[..c.len]);
+                written += c.len as u64;
+                head = Some(Chunk { off: 0, len: c.len, buf: copy, hash: c.hash });
+                p.set(written, total.max(written));
+                let _ = free_tx.send(c.buf);
+                continue;
+            }
             disk.write_at(&c.buf.as_slice()[..c.len], c.off)?;
             written += c.len as u64;
             if verify {
@@ -162,6 +174,13 @@ fn pipeline(disk: &Disk, src: &mut dyn Source, total: u64, verify: bool, p: &Pro
         }
         Ok(())
     })?;
+    if let Some(c) = head {
+        p.check()?;
+        disk.write_at(c.buf.as_slice(), 0)?;
+        if verify {
+            hashes.insert(0, (0, c.len, c.hash));
+        }
+    }
     disk.flush()?;
     if verify {
         p.stage("Verifying");
@@ -267,7 +286,9 @@ pub fn execute(job: &Job, p: &Progress) -> Result<String> {
                     // Clear any old backup partition table at the end of the drive.
                     let tail = (1u64 << 20).min(disk.size) / disk.sector * disk.sector;
                     let end = disk.size / disk.sector * disk.sector;
-                    disk.write_at(Aligned::new(tail as usize).as_slice(), end - tail)?;
+                    if let Err(e) = disk.write_at(Aligned::new(tail as usize).as_slice(), end - tail) {
+                        p.log(format!("Could not clear the end of the drive: {e:#}"));
+                    }
                     p.stage("Writing");
                     image::with_send_stream(path, img.compression, |r| pipeline(&disk, &mut Stream { r, off: 0 }, total, *verify, p))
                 }
@@ -358,7 +379,7 @@ fn check(disk: &Disk, p: &Progress) -> Result<String> {
         p.check()?;
         let n = ((disk.size - off) as usize).min(CHUNK);
         pattern(&mut a.as_mut()[..n], off);
-        let ok = disk.read_at(&mut b.as_mut()[..n], off).is_ok() && a.as_slice()[..n] == b.as_slice()[..n];
+        let ok = disk.read_once(&mut b.as_mut()[..n], off).is_ok() && a.as_slice()[..n] == b.as_slice()[..n];
         if !ok {
             bad += n as u64;
             first.get_or_insert(off);

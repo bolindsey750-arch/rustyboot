@@ -106,11 +106,37 @@ impl Disk {
         if off + buf.len() as u64 > self.size {
             bail!("The image is larger than the drive");
         }
-        write_all_at(&self.file, buf, off).with_context(|| format!("Writing to the drive failed at {}", crate::util::fmt_size(off)))
+        self.retry(|| write_all_at(&self.file, buf, off)).with_context(|| format!("Writing to the drive failed at {}", crate::util::fmt_size(off)))
     }
 
     pub fn read_at(&self, buf: &mut [u8], off: u64) -> Result<()> {
-        read_exact_at(&self.file, buf, off).with_context(|| format!("Reading from the drive failed at {}", crate::util::fmt_size(off)))
+        self.retry(|| read_exact_at(&self.file, buf, off)).with_context(|| format!("Reading from the drive failed at {}", crate::util::fmt_size(off)))
+    }
+
+    /// Reads once without retrying, for scanning a drive for bad areas.
+    pub fn read_once(&self, buf: &mut [u8], off: u64) -> Result<()> {
+        Ok(read_exact_at(&self.file, buf, off)?)
+    }
+
+    /// USB drives can briefly report that they are not ready, so failed access is tried again.
+    fn retry(&self, mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+        if self.guard.is_none() {
+            return f();
+        }
+        let mut tries = 0;
+        loop {
+            match f() {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let fatal = matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::InvalidInput | std::io::ErrorKind::UnexpectedEof);
+                    if fatal || tries >= 4 {
+                        return Err(e);
+                    }
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1000 * tries));
+                }
+            }
+        }
     }
 
     pub fn flush(&self) -> Result<()> {
@@ -209,6 +235,24 @@ mod imp {
         label: String,
     }
 
+    /// Volume labels are cached because reading them repeatedly keeps poking the drive.
+    fn label_of(path: &str, name: &[u16]) -> String {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::Instant;
+        static CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+        cache.retain(|_, v| v.1.elapsed().as_secs() < 60);
+        if let Some((l, _)) = cache.get(path) {
+            return l.clone();
+        }
+        let mut label = [0u16; 261];
+        unsafe { GetVolumeInformationW(name.as_ptr(), label.as_mut_ptr(), label.len() as u32, null_mut(), null_mut(), null_mut(), null_mut(), 0) };
+        let l = wstr(&label);
+        cache.insert(path.to_string(), (l.clone(), Instant::now()));
+        l
+    }
+
     fn volumes() -> Vec<Volume> {
         let mut out = vec![];
         let mut buf = [0u16; 512];
@@ -227,9 +271,8 @@ mod imp {
                     let mut paths = [0u16; 1024];
                     let mut len = 0;
                     let mount = if unsafe { GetVolumePathNamesForVolumeNameW(buf.as_ptr(), paths.as_mut_ptr(), paths.len() as u32, &mut len) } != 0 { wstr(&paths) } else { String::new() };
-                    let mut label = [0u16; 261];
-                    unsafe { GetVolumeInformationW(buf.as_ptr(), label.as_mut_ptr(), label.len() as u32, null_mut(), null_mut(), null_mut(), null_mut(), 0) };
-                    out.push(Volume { path, disks, mount, label: wstr(&label) });
+                    let label = if mount.is_empty() { String::new() } else { label_of(&path, &buf) };
+                    out.push(Volume { path, disks, mount, label });
                 }
             }
             if unsafe { FindNextVolumeW(h, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
@@ -362,6 +405,18 @@ mod imp {
         write: bool,
     }
 
+    fn lock_volume(path: &str, tries: u32) -> Option<Option<File>> {
+        let f = OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(path).ok()?;
+        for _ in 0..tries {
+            if ioctl(&f, FSCTL_LOCK_VOLUME, &[], &mut []).is_some() {
+                ioctl(&f, FSCTL_DISMOUNT_VOLUME, &[], &mut []);
+                return Some(Some(f));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        Some(None)
+    }
+
     impl Guard {
         pub fn flush(&self, f: &File) -> Result<()> {
             if self.write {
@@ -384,36 +439,45 @@ mod imp {
         let mut locks = vec![];
         if write {
             for v in volumes().into_iter().filter(|v| v.disks.contains(&num)) {
-                let Ok(f) = OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&v.path) else { continue };
-                let mut locked = false;
-                for _ in 0..20 {
-                    if ioctl(&f, FSCTL_LOCK_VOLUME, &[], &mut []).is_some() {
-                        locked = true;
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(150));
+                match lock_volume(&v.path, 20) {
+                    Some(Some(f)) => locks.push(f),
+                    Some(None) => bail!("The drive is in use. Close any windows or apps using it and try again."),
+                    None => {}
                 }
-                if !locked {
-                    bail!("The drive is in use. Close any windows or apps using it and try again.");
-                }
-                ioctl(&f, FSCTL_DISMOUNT_VOLUME, &[], &mut []);
-                locks.push(f);
             }
         }
-        let f = OpenOptions::new()
-            .read(true)
-            .write(write)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_NO_BUFFERING | if write { FILE_FLAG_WRITE_THROUGH } else { 0 })
-            .open(&d.id)
-            .context("Could not open the drive. Administrator access is required.")?;
-        if write {
-            if ioctl(&f, IOCTL_DISK_IS_WRITABLE, &[], &mut []).is_none() {
-                bail!("The drive is write-protected");
-            }
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(write)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_NO_BUFFERING | if write { FILE_FLAG_WRITE_THROUGH } else { 0 })
+                .open(&d.id)
+                .context("Could not open the drive. Administrator access is required.")
+        };
+        let f = open()?;
+        if !write {
+            return Ok((f, Guard { locks, write }));
+        }
+        if ioctl(&f, IOCTL_DISK_IS_WRITABLE, &[], &mut []).is_none() {
+            bail!("The drive is write-protected");
+        }
+        // Wipe the start of the drive first. Removing only the partition table can leave boot
+        // code behind that Windows mistakes for a broken volume, which then blocks all writes.
+        let head = super::Aligned::new((1usize << 20).min(d.size as usize));
+        let wiped = crate::util::write_all_at(&f, head.as_slice(), 0);
+        if wiped.is_err() {
             ioctl(&f, IOCTL_DISK_DELETE_DRIVE_LAYOUT, &[], &mut []);
             ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+            drop(f);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let f = open()?;
+            crate::util::write_all_at(&f, head.as_slice(), 0)
+                .context("Windows is not letting rustyboot write to this drive. Unplug it, plug it back in and try again")?;
+            ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+            return Ok((f, Guard { locks, write }));
         }
+        ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
         Ok((f, Guard { locks, write }))
     }
 }
